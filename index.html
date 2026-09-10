@@ -252,6 +252,15 @@ footer { text-align: center; color: #5b6572; font-size: 12px; margin-top: 24px; 
     <div class="wk-foot"><span class="legend">格式為「時:分」，例：1:25 = 1 小時 25 分。統計以每週一為一週之始。</span></div>
   </section>
 
+  <details class="card" id="backupPanel">
+    <summary>資料備份與搬家</summary>
+    <p>請先停止項目計時並重置番茄鐘，再下載完整 JSON 備份。檔案包含全部紀錄，只留在你的電腦，不會上傳。</p>
+    <button class="btn" id="backupExport">下載完整備份</button>
+    <p>在舊網址下載，再到新網址選擇檔案。匯入只允許尚未儲存資料的瀏覽器，避免覆蓋現有紀錄；請勿清除舊站資料。</p>
+    <label>選擇完整備份 <input id="backupFile" type="file" accept=".json,application/json"></label>
+    <button class="btn" id="backupImport">檢查並匯入</button>
+    <p id="backupStatus" role="status"></p>
+  </details>
   <footer>資料儲存在此瀏覽器 localStorage，不會上傳。</footer>
 </div>
 
@@ -753,6 +762,60 @@ function tick(){
   renderAll();
   setInterval(tick,250);
 })();
+
+// Versioned, local-only backups. Never overwrite an existing storage key.
+function validateTrackerBackup(input){
+  const fail=()=>{ throw new Error('備份格式不符或資料不完整，未匯入。'); };
+  const str=v=>typeof v==='string'&&v.length>0&&v.length<=1000;
+  const num=v=>Number.isFinite(v)&&v>=0&&v<=8640000000000000;
+  if(!input||input.format!=='work-life-tracker-backup'||input.version!==1) fail();
+  const s=input.data;
+  if(!s||!Array.isArray(s.items)||!Array.isArray(s.events)||!Array.isArray(s.pomos)||s.active!==null) fail();
+  if(s.items.length>10000||s.events.length>200000||s.pomos.length>200000) fail();
+  const ids=new Set();
+  for(const i of s.items){
+    if(!i||!str(i.id)||/["\\\]\r\n\0]/.test(i.id)||!str(i.cat)||!str(i.name)||ids.has(i.id)) fail();
+    ids.add(i.id);
+  }
+  for(const e of s.events) if(!e||!str(e.i)||!num(e.s)||!num(e.e)||e.e<e.s) fail();
+  for(const p of s.pomos) if(!p||!num(p.ts)||typeof p.d!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(p.d)||!Number.isFinite(p.m)||p.m<=0||p.m>1440||(p.item!==null&&!str(p.item))) fail();
+  const c=s.settings;
+  if(!c||!['focus','break','long'].every(k=>Number.isFinite(c[k])&&c[k]>0&&c[k]<=1440)||typeof c.auto!=='boolean'||typeof c.link!=='string'||(c.link!==''&&!ids.has(c.link))) fail();
+  // Pick known fields only. Deleted-item historical references are intentionally retained.
+  return {items:s.items.map(({id,cat,name})=>({id,cat,name})),events:s.events.map(({i,s,e})=>({i,s,e})),pomos:s.pomos.map(({d,ts,m,item})=>({d,ts,m,item})),settings:{focus:c.focus,break:c.break,long:c.long,auto:c.auto,link:c.link},active:null};
+}
+function trackerBackupIdle(){
+  if(state.active||pomo.running||pomo.remaining!==durOf(pomo.mode)*60000) throw new Error('請先停止項目計時，並重置番茄鐘後再操作。');
+}
+function importTrackerBackup(input){
+  const next=validateTrackerBackup(input);
+  trackerBackupIdle();
+  if(localStorage.getItem(LS_KEY)!==null) throw new Error('此網址已有儲存資料，為避免覆蓋已拒絕匯入。請保留資料，改在尚未使用的新網址匯入。');
+  // A single localStorage write is atomic; quota failures leave the original key untouched.
+  localStorage.setItem(LS_KEY,JSON.stringify(next));
+  return next;
+}
+$('#backupExport').addEventListener('click',()=>{
+  try{
+    trackerBackupIdle();
+    const backup={format:'work-life-tracker-backup',version:1,exportedAt:new Date().toISOString(),data:state};
+    validateTrackerBackup(backup);
+    const url=URL.createObjectURL(new Blob([JSON.stringify(backup,null,2)],{type:'application/json'}));
+    const a=document.createElement('a'); a.href=url; a.download='work-life-tracker-'+todayStr()+'.json'; a.click();
+    setTimeout(()=>URL.revokeObjectURL(url),30000);
+    $('#backupStatus').textContent='已產生完整備份，請確認下載檔案已保存。原站資料未更動。';
+  }catch(e){ $('#backupStatus').textContent=e.message; }
+});
+$('#backupImport').addEventListener('click',async()=>{
+  const button=$('#backupImport'); button.disabled=true;
+  try{
+    const file=$('#backupFile').files[0];
+    if(!file||file.size>20*1024*1024) throw new Error('請選擇 20 MB 以內的完整 JSON 備份。');
+    importTrackerBackup(JSON.parse(await file.text()));
+    location.reload();
+  }catch(e){ $('#backupStatus').textContent='匯入未完成：'+e.message; }
+  finally{ button.disabled=false; }
+});
 
 function renderAll(){
   renderItems();
